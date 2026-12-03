@@ -5,13 +5,17 @@ import (
 	"crypto/md5"
 	"fmt"
 	"os"
+	"reflect"
 	"strconv"
+	"sync"
 	"time"
 
+	"github.com/xtls/xray-core/common"
 	c "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/common/utils"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/store"
 	"github.com/xtls/xray-core/transport/internet"
@@ -37,12 +41,42 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 	return stat.Connection(conn), nil
 }
 
+func init() {
+	common.Must(internet.RegisterTransportDialer(protocolName, Dial))
+
+	if timeout := os.Getenv("XRAY-GRPC-IDLE-TIMEOUT"); timeout != "" {
+		if d, err := time.ParseDuration(timeout); err == nil && d > 0 {
+			ClientConnIdleTimeout = d
+		}
+	}
+
+	if buf := os.Getenv("XRAY-GRPC-READ-BUF-SIZE"); buf != "" {
+		if i, err := strconv.Atoi(buf); err == nil && i > 0 {
+			ReadBufSize = i
+		}
+	}
+
+	if buf := os.Getenv("XRAY-GRPC-WRITE-BUF-SIZE"); buf != "" {
+		if i, err := strconv.Atoi(buf); err == nil && i > 0 {
+			WriteBufSize = i
+		}
+	}
+
+	if buf := os.Getenv("XRAY-GRPC-CONN-WINDOWS-SIZE"); buf != "" {
+		if i, err := strconv.Atoi(buf); err == nil && i > 0 {
+			ConnWindowSize = i
+		}
+	}
+}
+
 type dialerConf struct {
 	net.Destination
 	*internet.MemoryStreamConfig
 }
 
-// generateCacheKey creates a content-based cache key for gRPC connections
+// generateCacheKey creates a content-based cache key for gRPC connections.
+// Dialers sharing the same key are interchangeable, so they may share a
+// single ClientConn.
 func (d dialerConf) generateCacheKey() string {
 	// Create a string representation of the key components
 	keyStr := fmt.Sprintf("%s:%s:%s:%s:%s",
@@ -55,22 +89,30 @@ func (d dialerConf) generateCacheKey() string {
 
 	// Add protocol-specific settings hash if available
 	if grpcSettings, ok := d.ProtocolSettings.(*Config); ok {
-		keyStr += fmt.Sprintf(":%s:%s:%t:%d:%d:%t",
+		keyStr += fmt.Sprintf(":%s:%s:%t:%d:%d:%t:%d:%s",
 			grpcSettings.ServiceName,
 			grpcSettings.Authority,
 			grpcSettings.MultiMode,
 			grpcSettings.IdleTimeout,
 			grpcSettings.HealthCheckTimeout,
 			grpcSettings.PermitWithoutStream,
+			grpcSettings.InitialWindowsSize,
+			grpcSettings.UserAgent,
 		)
 	}
 
 	// Add security settings hash
-	if d.SecuritySettings != nil {
-		if tlsConfig, ok := d.SecuritySettings.(*tls.Config); ok {
-			keyStr += fmt.Sprintf(":tls:%s:%s", tlsConfig.ServerName, tlsConfig.Fingerprint)
-		}
+	switch security := d.SecuritySettings.(type) {
+	case *tls.Config:
+		keyStr += fmt.Sprintf(":tls:%s:%s:%v", security.ServerName, security.Fingerprint, security.NextProtocol)
+	case *reality.Config:
+		keyStr += fmt.Sprintf(":reality:%s:%s:%s:%v:%v", security.ServerName, security.Fingerprint, security.Dest, security.ShortIds, security.PublicKey)
 	}
+
+	// Socket options and the final mask are bound to the underlying
+	// connection, so connections created with different ones must not be
+	// shared. Their identity is used as a discriminator here.
+	keyStr += fmt.Sprintf(":sock:%p:finalmask:%p", d.SocketSettings, d.FinalMask)
 
 	// Generate MD5 hash of the key string
 	hash := md5.Sum([]byte(keyStr))
@@ -82,41 +124,12 @@ var (
 	ReadBufSize           = 2 * 1024
 	WriteBufSize          = 2 * 1024
 	ConnWindowSize        = 32 * 1024
+
+	// dialerAccess serializes the lookup-and-create of cached connections, so
+	// that a connection which is still in use is never closed and replaced by
+	// a newly created one.
+	dialerAccess sync.Mutex
 )
-
-func init() {
-	timeout := os.Getenv("XRAY-GRPC-IDLE-TIMEOUT")
-	if timeout != "" {
-		d, err := time.ParseDuration(timeout)
-		if err == nil && d > 0 {
-			ClientConnIdleTimeout = d
-		}
-	}
-
-	buf := os.Getenv("XRAY-GRPC-READ-BUF-SIZE")
-	if buf != "" {
-		i, err := strconv.Atoi(buf)
-		if err == nil && i > 0 {
-			ReadBufSize = i
-		}
-	}
-
-	buf = os.Getenv("XRAY-GRPC-WRITE-BUF-SIZE")
-	if buf != "" {
-		i, err := strconv.Atoi(buf)
-		if err == nil && i > 0 {
-			WriteBufSize = i
-		}
-	}
-
-	buf = os.Getenv("XRAY-GRPC-CONN-WINDOWS-SIZE")
-	if buf != "" {
-		i, err := strconv.Atoi(buf)
-		if err == nil && i > 0 {
-			ConnWindowSize = i
-		}
-	}
-}
 
 func dialgRPC(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (net.Conn, error) {
 	grpcSettings := streamSettings.ProtocolSettings.(*Config)
@@ -125,7 +138,6 @@ func dialgRPC(ctx context.Context, dest net.Destination, streamSettings *interne
 	if err != nil {
 		return nil, errors.New("Cannot dial gRPC").Base(err)
 	}
-
 	client := encoding.NewGRPCServiceClient(conn)
 	if grpcSettings.MultiMode {
 		errors.LogDebug(ctx, "using gRPC multi mode service name: `"+grpcSettings.getServiceName()+"` stream name: `"+grpcSettings.getTunMultiStreamName()+"`")
@@ -133,8 +145,7 @@ func dialgRPC(ctx context.Context, dest net.Destination, streamSettings *interne
 		if err != nil {
 			return nil, errors.New("Cannot dial gRPC").Base(err)
 		}
-
-		return encoding.NewMultiHunkConn(grpcService, nil), nil
+		return encoding.NewMultiHunkConn(grpcService, nil, nil), nil
 	}
 
 	errors.LogDebug(ctx, "using gRPC tun mode service name: `"+grpcSettings.getServiceName()+"` stream name: `"+grpcSettings.getTunStreamName()+"`")
@@ -143,21 +154,23 @@ func dialgRPC(ctx context.Context, dest net.Destination, streamSettings *interne
 		return nil, errors.New("Cannot dial gRPC").Base(err)
 	}
 
-	return encoding.NewHunkConn(grpcService, nil), nil
+	return encoding.NewHunkConn(grpcService, nil, nil), nil
 }
 
 func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (*grpc.ClientConn, error) {
+	dialerAccess.Lock()
+	defer dialerAccess.Unlock()
+
 	// Try to get store from features
 	var st *store.Store
 	if instance := core.FromContext(ctx); instance != nil {
-		if s := instance.GetFeature(store.Type()); s != nil {
-			st = s.(*store.Store)
+		if s, ok := instance.GetFeature(store.Type()).(*store.Store); ok {
+			st = s
 		}
 	}
 
 	tlsConfig := tls.ConfigFromStreamSettings(streamSettings)
 	realityConfig := reality.ConfigFromStreamSettings(streamSettings)
-	sockopt := streamSettings.SocketSettings
 	grpcSettings := streamSettings.ProtocolSettings.(*Config)
 
 	// Generate cache key once for both Get and Put operations
@@ -178,7 +191,7 @@ func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *in
 	}
 
 	// Create new connection
-	conn, err := createGrpcConnection(ctx, dest, tlsConfig, realityConfig, sockopt, grpcSettings)
+	conn, err := createGrpcConnection(ctx, dest, tlsConfig, realityConfig, streamSettings, grpcSettings)
 	if err != nil {
 		return nil, err
 	}
@@ -197,9 +210,10 @@ func createGrpcConnection(
 	dest net.Destination,
 	tlsConfig *tls.Config,
 	realityConfig *reality.Config,
-	sockopt *internet.SocketConfig,
+	streamSettings *internet.MemoryStreamConfig,
 	grpcSettings *Config,
 ) (*grpc.ClientConn, error) {
+	sockopt := streamSettings.SocketSettings
 
 	dialOptions := []grpc.DialOption{
 		grpc.WithConnectParams(grpc.ConnectParams{
@@ -243,24 +257,26 @@ func createGrpcConnection(
 			gctx = session.ContextWithOutbounds(gctx, session.OutboundsFromContext(ctx))
 			gctx = session.ContextWithTimeoutOnly(gctx, true)
 
-			c, err := internet.DialSystem(gctx, net.TCPDestination(address, port), sockopt)
+			var rawConn net.Conn
+			if streamSettings.FinalMask != nil {
+				rawConn, err = streamSettings.FinalMask.DialTCP(gctx, net.TCPDestination(address, port))
+			} else {
+				rawConn, err = internet.DialSystem(gctx, net.TCPDestination(address, port), sockopt)
+			}
 			if err == nil {
 				if tlsConfig != nil {
-					config := tlsConfig.GetTLSConfig()
-					if config.ServerName == "" && address.Family().IsDomain() {
-						config.ServerName = address.Domain()
-					}
+					config := tlsConfig.GetTLSConfig(tls.WithDestination(dest))
 					if fingerprint := tls.GetFingerprint(tlsConfig.Fingerprint); fingerprint != nil {
-						return tls.UClient(c, config, fingerprint), nil
+						return tls.UClient(rawConn, config, fingerprint), nil
 					} else { // Fallback to normal gRPC TLS
-						return tls.Client(c, config), nil
+						return tls.Client(rawConn, config), nil
 					}
 				}
 				if realityConfig != nil {
-					return reality.UClient(c, realityConfig, gctx, dest)
+					return reality.UClient(rawConn, realityConfig, gctx, dest)
 				}
 			}
-			return c, err
+			return rawConn, err
 		}),
 	}
 
@@ -292,10 +308,6 @@ func createGrpcConnection(
 		dialOptions = append(dialOptions, grpc.WithInitialWindowSize(grpcSettings.InitialWindowsSize))
 	}
 
-	if grpcSettings.UserAgent != "" {
-		dialOptions = append(dialOptions, grpc.WithUserAgent(grpcSettings.UserAgent))
-	}
-
 	var grpcDestHost string
 	if dest.Address.Family().IsDomain() {
 		grpcDestHost = dest.Address.Domain()
@@ -303,9 +315,34 @@ func createGrpcConnection(
 		grpcDestHost = dest.Address.IP().String()
 	}
 
-	conn, err := grpc.Dial(net.JoinHostPort(grpcDestHost, dest.Port.String()),
+	conn, err := grpc.NewClient(
+		"passthrough:///"+net.JoinHostPort(grpcDestHost, dest.Port.String()),
 		dialOptions...,
 	)
+	if err == nil {
+		userAgent := grpcSettings.UserAgent
+		// It's NOT recommended to set the UA of gRPC connections to that of real browsers, as they are fundamentally incapable of initiating real gRPC connections.
+		switch userAgent {
+		case "chrome", "":
+			userAgent = utils.ChromeUA
+		case "firefox":
+			userAgent = utils.FirefoxUA
+		case "edge":
+			userAgent = utils.MSEdgeUA
+		case "golang":
+			userAgent = ""
+		}
+		setUserAgent(conn, userAgent)
+		conn.Connect()
+	}
 
 	return conn, err
+}
+
+// setUserAgent overrides the user-agent on a ClientConn to remove the
+// "grpc-go/version" suffix that grpc.WithUserAgent unconditionally appends.
+func setUserAgent(conn *grpc.ClientConn, ua string) {
+	if f := reflect.ValueOf(conn).Elem().FieldByName("dopts").FieldByName("copts").FieldByName("UserAgent"); f.IsValid() {
+		*(*string)(f.Addr().UnsafePointer()) = ua
+	}
 }
