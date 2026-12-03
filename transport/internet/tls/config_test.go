@@ -73,6 +73,16 @@ func TestInsecureCertificates(t *testing.T) {
 	}
 }
 
+func TestAllowInsecure(t *testing.T) {
+	if tlsConfig := (&Config{}).GetTLSConfig(); tlsConfig.InsecureSkipVerify {
+		t.Error("InsecureSkipVerify is set without allowInsecure")
+	}
+
+	if tlsConfig := (&Config{AllowInsecure: true}).GetTLSConfig(); !tlsConfig.InsecureSkipVerify {
+		t.Error("InsecureSkipVerify is not set with allowInsecure")
+	}
+}
+
 func BenchmarkCertificateIssuing(b *testing.B) {
 	ct, _ := cert.MustGenerate(nil, cert.Authority(true), cert.KeyUsage(x509.KeyUsageCertSign))
 	certificate := ParseCertificate(ct)
