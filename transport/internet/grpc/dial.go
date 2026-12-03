@@ -44,12 +44,6 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 func init() {
 	common.Must(internet.RegisterTransportDialer(protocolName, Dial))
 
-	if timeout := os.Getenv("XRAY-GRPC-IDLE-TIMEOUT"); timeout != "" {
-		if d, err := time.ParseDuration(timeout); err == nil && d > 0 {
-			ClientConnIdleTimeout = d
-		}
-	}
-
 	if buf := os.Getenv("XRAY-GRPC-READ-BUF-SIZE"); buf != "" {
 		if i, err := strconv.Atoi(buf); err == nil && i > 0 {
 			ReadBufSize = i
@@ -120,10 +114,9 @@ func (d dialerConf) generateCacheKey() string {
 }
 
 var (
-	ClientConnIdleTimeout = 30 * time.Second
-	ReadBufSize           = 2 * 1024
-	WriteBufSize          = 2 * 1024
-	ConnWindowSize        = 32 * 1024
+	ReadBufSize    = 2 * 1024
+	WriteBufSize   = 2 * 1024
+	ConnWindowSize = 32 * 1024
 
 	// dialerAccess serializes the lookup-and-create of cached connections, so
 	// that a connection which is still in use is never closed and replaced by
@@ -281,10 +274,6 @@ func createGrpcConnection(
 	}
 
 	dialOptions = append(dialOptions, grpc.WithTransportCredentials(insecure.NewCredentials()))
-
-	if ClientConnIdleTimeout > 0 {
-		dialOptions = append(dialOptions, grpc.WithIdleTimeout(ClientConnIdleTimeout))
-	}
 
 	authority := ""
 	if grpcSettings.Authority != "" {
