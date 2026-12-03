@@ -223,27 +223,27 @@ func requiresTransportSecurity(address *Address) bool {
 	return !geodata.GetPrivateDomainMatcher().MatchAny(domain)
 }
 
-func validateOutboundTransportSecurity(rawConfig interface{}, senderSettings *proxyman.SenderConfig) error {
+// warnOutboundTransportSecurity warns about outbounds that reach a public
+// address without TLS or other encryption.
+func warnOutboundTransportSecurity(rawConfig interface{}, senderSettings *proxyman.SenderConfig) {
 	if senderSettings.StreamSettings != nil && senderSettings.StreamSettings.GetSecurityType() != "" {
-		return nil
+		return
 	}
 
 	if vlessCfg, ok := rawConfig.(*VLessOutboundConfig); ok {
 		if vlessCfg.Encryption != "" && vlessCfg.Encryption != "none" {
-			return nil
+			return
 		}
 		if requiresTransportSecurity(vlessCfg.Address) {
-			return errors.New("vless without TLS or other encryption is prohibited unless the server address is a private IP or domain")
+			errors.LogWarning(context.Background(), "vless without TLS or other encryption is sending traffic to a public address, the traffic is not encrypted")
 		}
 	}
 
 	if tjCfg, ok := rawConfig.(*TrojanClientConfig); ok {
 		if requiresTransportSecurity(tjCfg.Address) {
-			return errors.New("trojan without TLS is prohibited unless the server address is a private IP or domain")
+			errors.LogWarning(context.Background(), "trojan without TLS is sending traffic to a public address, the traffic is not encrypted")
 		}
 	}
-
-	return nil
 }
 
 // validateXDrive allows only encrypted VLESS on xdrive, with native multiplex on every client connection.
@@ -381,9 +381,7 @@ func (c *OutboundDetourConfig) Build() (*core.OutboundHandlerConfig, error) {
 	if err := validateXDrive(ts, senderSettings.StreamSettings, nil); err != nil {
 		return nil, err
 	}
-	if err := validateOutboundTransportSecurity(rawConfig, senderSettings); err != nil {
-		return nil, err
-	}
+	warnOutboundTransportSecurity(rawConfig, senderSettings)
 
 	if _, ok := ts.(*masque.ClientConfig); !ok && senderSettings.StreamSettings != nil && senderSettings.StreamSettings.ProtocolName == "masque" {
 		return nil, errors.New("the masque transport can only be used by the masque outbound")
